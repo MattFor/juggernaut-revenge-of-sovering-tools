@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# juggernaut-install: verify and push Juggernaut: Revenge of Sovering (v2.4.3) into Armbat on Android.
+set -euo pipefail
+
+PKG="ru.mail.games.juggernaut"
+EXPECTED_APK_SHA256="88ee49ceabc6b160ee37b56b75e2f467ae2e5afb68a7718fae436f28827ff587"
+EXPECTED_OBB_SHA256="447d5f6ca782b91457f5acd5f51f00274a2a60a07de59cf58698df2cd320e44e"
+EXPECTED_OBB_NAME="main.24304.ru.mail.games.juggernaut.obb"
+
+usage() {
+    cat <<'EOF'
+juggernaut-install APK OBB [--skip-hash] [--serial SERIAL]
+juggernaut-install -h
+
+Verify your own Mail.Ru-signed v2.4.3 APK and matching Adreno ATC OBB, then push
+them into /sdcard/armbat/ over adb for Armbat on a 64-bit-only Android phone.
+
+Environment:
+  ADB               adb binary (default: adb on PATH or $ANDROID_HOME/platform-tools/adb)
+  ANDROID_SERIAL    target device serial
+EOF
+}
+
+die() {
+    printf 'juggernaut-install: %s\n' "$*" >&2
+    exit 1
+}
+
+find_adb() {
+    if [[ -n ${ADB:-} ]]; then
+        printf '%s\n' "$ADB"
+        return
+    fi
+    if command -v adb >/dev/null 2>&1; then
+        command -v adb
+        return
+    fi
+    local root
+    for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/applications/android-sdk" "$HOME/Android/Sdk"; do
+        if [[ -n $root && -x "$root/platform-tools/adb" ]]; then
+            printf '%s\n' "$root/platform-tools/adb"
+            return
+        fi
+    done
+    die "adb not found: put platform-tools on PATH or set ANDROID_HOME"
+}
+
+skip_hash=0
+serial=${ANDROID_SERIAL:-}
+pos=()
+while (($#)); do
+    case $1 in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --skip-hash)
+            skip_hash=1
+            shift
+            ;;
+        --serial | -s)
+            (($# >= 2)) || die "missing argument for $1"
+            serial=$2
+            shift 2
+            ;;
+        --)
+            shift
+            pos+=("$@")
+            break
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            pos+=("$1")
+            shift
+            ;;
+    esac
+done
+
+((${#pos[@]} == 2)) || {
+    usage >&2
+    exit 2
+}
+apk=${pos[0]}
+obb=${pos[1]}
+[[ -f $apk ]] || die "APK not found: $apk"
+[[ -f $obb ]] || die "OBB not found: $obb"
+
+if ((! skip_hash)); then
+    apk_hash=$(sha256sum "$apk" | awk '{print $1}')
+    obb_hash=$(sha256sum "$obb" | awk '{print $1}')
+    [[ $apk_hash == "$EXPECTED_APK_SHA256" ]] || die "APK SHA-256 mismatch: $apk_hash (pass --skip-hash to override)"
+    [[ $obb_hash == "$EXPECTED_OBB_SHA256" ]] || die "OBB SHA-256 mismatch: $obb_hash (pass --skip-hash to override)"
+fi
+
+adb_bin=$(find_adb)
+adb_args=()
+[[ -n $serial ]] && adb_args+=(-s "$serial")
+
+"$adb_bin" "${adb_args[@]}" shell "mkdir -p /sdcard/armbat/android/obb/$PKG"
+"$adb_bin" "${adb_args[@]}" push "$apk" "/sdcard/armbat/$PKG-2.4.3.apk"
+"$adb_bin" "${adb_args[@]}" push "$obb" "/sdcard/armbat/android/obb/$PKG/$EXPECTED_OBB_NAME"
+printf 'installed Juggernaut APK and OBB into /sdcard/armbat/\n'

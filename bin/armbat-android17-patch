@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""armbat-android17-patch: remove GuestContext.getDisplayNoVerify() from an Armbat APK for Android 17.
+
+On Android 17 (API 37), ContextWrapper.getDisplayNoVerify() is final, so Armbat builds that declare
+GuestLauncher$GuestContext.getDisplayNoVerify() crash on guest launch with LinkageError.
+This tool decompiles DEX only (apktool -r), removes that unused method, rebuilds while keeping
+native libraries uncompressed and 16 KB page-aligned, and signs the result with a persistent key.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+METHOD_RE = re.compile(
+	r"\.method public final getDisplayNoVerify\(\)Landroid/view/Display;\n.*?\.end method\n",
+	re.DOTALL,
+)
+SIGNATURE_FILES = (".SF", ".RSA", ".DSA", ".EC", "MANIFEST.MF")
+
+
+def die(msg: str) -> None:
+	sys.exit(f"armbat-android17-patch: {msg}")
+
+
+def strip_get_display_no_verify(smali: str) -> str:
+	"""Remove GuestContext.getDisplayNoVerify() from GuestLauncher$GuestContext.smali."""
+	updated, count = METHOD_RE.subn("", smali)
+	if count == 0:
+		die("getDisplayNoVerify() not found in GuestLauncher$GuestContext.smali (already fixed or unknown build)")
+	if count > 1:
+		die(f"expected 1 getDisplayNoVerify() method, found {count}")
+	return updated
+
+
+def find_apktool() -> list[str]:
+	found = shutil.which("apktool")
+	if found:
+		return [found]
+	for env in ("APKTOOL_JAR",):
+		val = os.environ.get(env)
+		if val and Path(val).is_file():
+			return ["java", "-jar", val]
+	candidate = Path.home() / "applications/android-modding/bin/apktool.jar"
+	if candidate.is_file():
+		return ["java", "-jar", str(candidate)]
+	die("apktool not found: put apktool on PATH or set APKTOOL_JAR")
+	raise AssertionError
+
+
+def build_tool(name: str) -> tuple[str, Path | None]:
+	found = shutil.which(name)
+	if found:
+		return found, None
+	roots = [
+		os.environ.get("ANDROID_HOME"),
+		os.environ.get("ANDROID_SDK_ROOT"),
+		str(Path.home() / "applications/android-sdk"),
+		str(Path.home() / "Android/Sdk"),
+	]
+	for root in roots:
+		if not root:
+			continue
+		sdk = Path(root)
+		tools = sorted(sdk.glob(f"build-tools/*/{name}"))
+		if tools:
+			lib64 = sdk / "platform-tools/lib64"
+			return str(tools[-1]), lib64 if lib64.is_dir() else None
+	die(f"{name} not found: put Android build-tools on PATH or set ANDROID_HOME")
+	raise AssertionError
+
+
+def is_sig_entry(name: str) -> bool:
+	if not name.startswith("META-INF/"):
+		return False
+	base = name[len("META-INF/") :]
+	return "/" not in base and base.endswith(SIGNATURE_FILES)
+
+
+def ensure_keystore(keystore: Path) -> None:
+	if keystore.exists():
+		return
+	keystore.parent.mkdir(parents=True, exist_ok=True)
+	subprocess.run(
+		[
+			"keytool",
+			"-genkeypair",
+			"-keystore",
+			str(keystore),
+			"-storetype",
+			"PKCS12",
+			"-alias",
+			"patch",
+			"-keyalg",
+			"RSA",
+			"-keysize",
+			"2048",
+			"-validity",
+			"36500",
+			"-storepass",
+			"android",
+			"-keypass",
+			"android",
+			"-dname",
+			"CN=armbat-android17-patch",
+		],
+		check=True,
+		capture_output=True,
+	)
+
+
+def main() -> None:
+	p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	p.add_argument("apk", type=Path, help="official Armbat APK (dev.armbat)")
+	p.add_argument("out", type=Path, help="patched, 16 KB-aligned, signed APK to write")
+	p.add_argument(
+		"--keystore",
+		type=Path,
+		default=Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+		/ "juggernaut-revenge-of-sovering-tools/key.jks",
+		help="signing key, created on first use; keep it so Armbat updates preserve settings",
+	)
+	args = p.parse_args()
+
+	apktool = find_apktool()
+	zipalign, lib64 = build_tool("zipalign")
+	apksigner, _ = build_tool("apksigner")
+	ensure_keystore(args.keystore)
+
+	with tempfile.TemporaryDirectory(prefix="armbat-a17-") as tmp_dir:
+		tmp = Path(tmp_dir)
+		dec = tmp / "dec"
+		rebuilt = tmp / "rebuilt.apk"
+		unsigned = tmp / "unsigned.apk"
+		aligned = tmp / "aligned.apk"
+
+		subprocess.run([*apktool, "d", "-r", "-f", "-o", str(dec), str(args.apk)], check=True)
+		hits = list(dec.glob("smali*/dev/armbat/GuestLauncher$GuestContext.smali"))
+		if len(hits) != 1:
+			die(f"expected 1 GuestLauncher$GuestContext.smali, found {len(hits)}")
+		target = hits[0]
+		target.write_text(strip_get_display_no_verify(target.read_text(encoding="utf-8")), encoding="utf-8")
+
+		subprocess.run([*apktool, "b", "-o", str(rebuilt), str(dec)], check=True)
+
+		# Replace only classes*.dex inside the original APK so native .so storage stays untouched.
+		with (
+			zipfile.ZipFile(args.apk, "r") as orig,
+			zipfile.ZipFile(rebuilt, "r") as repacked,
+			zipfile.ZipFile(unsigned, "w") as dst,
+		):
+			new_dex = {n: repacked.read(n) for n in repacked.namelist() if re.fullmatch(r"classes\d*\.dex", n)}
+			if not new_dex:
+				die("rebuilt APK contains no classes*.dex files")
+			written: set[str] = set()
+			for item in orig.infolist():
+				if is_sig_entry(item.filename):
+					continue
+				if item.filename in new_dex:
+					dst.writestr(item, new_dex[item.filename], compress_type=item.compress_type)
+					written.add(item.filename)
+				elif not re.fullmatch(r"classes\d*\.dex", item.filename):
+					dst.writestr(item, orig.read(item), compress_type=item.compress_type)
+			for name, payload in sorted(new_dex.items()):
+				if name not in written:
+					dst.writestr(name, payload, compress_type=zipfile.ZIP_DEFLATED)
+
+		env = os.environ.copy()
+		if lib64:
+			old = env.get("LD_LIBRARY_PATH", "")
+			env["LD_LIBRARY_PATH"] = f"{lib64}:{old}" if old else str(lib64)
+		subprocess.run([zipalign, "-f", "-P", "16", "4", str(unsigned), str(aligned)], env=env, check=True)
+
+		args.out.parent.mkdir(parents=True, exist_ok=True)
+		subprocess.run(
+			[
+				apksigner,
+				"sign",
+				"--ks",
+				str(args.keystore),
+				"--ks-pass",
+				"pass:android",
+				"--v1-signing-enabled",
+				"true",
+				"--v2-signing-enabled",
+				"true",
+				"--v3-signing-enabled",
+				"true",
+				"--out",
+				str(args.out),
+				str(aligned),
+			],
+			check=True,
+		)
+
+	print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+	main()
