@@ -5,7 +5,7 @@
 
 Tools to run Juggernaut: Revenge of Sovering on 64-bit-only Android phones through Armbat, including an Android 17 fix.
 
-<!-- TODO before the first release: add a screenshot from the phone -->
+![The game's own loading picture and a frame of its intro, above the Armbat patch at work: it removes the one method that stops games on Android 17](docs/images/showcase.png)
 
 ## Features
 
